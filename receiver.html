@@ -1,0 +1,168 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>dsh · 本机网页预览</title>
+<style>
+*{box-sizing:border-box}body{background:#101820;color:#eef5fa;margin:0;font:16px system-ui}
+main{width:min(92%,440px);margin:14vh auto}h1{font-size:25px}p,output{line-height:1.7;color:#b9cad4}
+input,button{font:inherit;padding:14px;width:100%;border-radius:10px;border:1px solid #314755;margin:6px 0;background:#182733;color:inherit}
+button{background:#67deca;color:#102432;font-weight:600;cursor:pointer}output{display:block;margin-top:16px}
+iframe{border:0;width:100%;height:100%;position:fixed;inset:0;background:white}
+</style>
+<main><h1>dsh · 本机网页预览</h1>
+<form><p>在微信开发者工具的网页预览中点击「在浏览器中运行」，粘贴本次配对信息。请只运行可信项目。</p>
+<input type="password" placeholder="一次性配对信息" autocomplete="off" required maxlength="250" aria-label="一次性配对信息">
+<button>连接并运行</button></form><output>等待配对</output></main>
+<script>
+'use strict';
+async function connect(fragment,note,register,token){
+  const [tag,localIP,...extra]=fragment.split('~');
+  if(extra.length||localIP!==undefined&&(!/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/.test(localIP)||
+    !/^\d{1,3}(\.\d{1,3}){3}$/.test(localIP)||localIP.split('.').some(v=>+v>255||String(+v)!==v)))throw Error('本机地址无效');
+  if(!/^\d{1,5}\.\d{1,5}\.[a-f0-9]{12}\.[a-f0-9]{32}\.[a-f0-9]{64}$/.test(tag))throw Error('测试地址不完整');
+  const [port,stunPort,user,password,hash]=tag.split('.');
+  if(+port<1024||+port>65535||+stunPort<1024||+stunPort>65535||+port===+stunPort)throw Error('端口无效');
+  note('测试号 '+port+' · STUN '+stunPort+(localIP?' · 本机网卡':' · 仅回环'));
+  if(typeof RTCPeerConnection!=='function')throw Error('当前页面无 RTCPeerConnection');
+  const pc=new RTCPeerConnection({iceServers:localIP?[]:[{urls:'stun:127.0.0.1:'+stunPort}]});
+  register(pc);
+  const dc=pc.createDataChannel('test',{negotiated:true,id:0,ordered:true});
+  pc.oniceconnectionstatechange=()=>note('ICE '+pc.iceConnectionState);
+  pc.onconnectionstatechange=()=>note('连接 '+pc.connectionState);
+  pc.onicecandidateerror=e=>note('ICE '+e.errorCode+' '+e.errorText);
+  dc.onerror=()=>note('数据通道错误');
+  receive(dc,token);
+  pc.onicegatheringstatechange=()=>note('收集 '+pc.iceGatheringState);
+  const seen=new Set();
+  pc.onicecandidate=({candidate:c})=>{
+    if(c&&!seen.has(c.type)){seen.add(c.type);note('候选 '+c.type);}
+  };
+  note('正在创建连接');
+  await pc.setLocalDescription(await pc.createOffer());
+  const mid=pc.localDescription.sdp.match(/a=mid:([^\r\n]+)/)[1];
+  const lines=['v=0','o=- 1 1 IN IP4 127.0.0.1','s=-','t=0 0','a=ice-lite','a=group:BUNDLE '+mid,
+    'm=application '+port+' UDP/DTLS/SCTP webrtc-datachannel','c=IN IP4 '+(localIP||'127.0.0.1'),'a=mid:'+mid,
+    'a=ice-ufrag:'+user,'a=ice-pwd:'+password,'a=fingerprint:sha-256 '+hash.toUpperCase().match(/../g).join(':'),
+    'a=setup:passive','a=sctp-port:5000','a=max-message-size:1024',
+    'a=candidate:1 1 UDP 2130706431 127.0.0.1 '+port+' typ host','a=end-of-candidates',''];
+  if(localIP)lines.splice(-3,1,'a=candidate:2 1 UDP 2130706175 '+localIP+' '+port+' typ host');
+  await pc.setRemoteDescription({type:'answer',sdp:lines.join('\r\n')});
+  note('本机双端口已设置');
+}
+
+function render(hash){
+  function decode(s){
+    return Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
+  }
+  function unpack(){
+    const m=/^#p1\.(\d{1,7})\.([A-Za-z0-9_-]+)$/.exec(hash);
+    if(!m||hash.length>196608||+m[1]>1048576)throw Error('片段缺失或超长');
+    const src=decode(m[2]),out=new Uint8Array(+m[1]);
+    let p=0,i=0;
+    while(i<src.length){
+      const tag=src[i++],n=tag<128?tag+1:tag-125;
+      if(p+n>out.length)throw Error('数据越界');
+      if(tag<128){
+        if(i+n>src.length)throw Error('文件截断');
+        out.set(src.subarray(i,i+n),p);i+=n;p+=n;
+      }else{
+        if(i+2>src.length)throw Error('片段截断');
+        const d=src[i++]*256+src[i++];
+        if(!d||d>p)throw Error('压缩数据损坏');
+        for(let j=0;j<n;j++){out[p]=out[p-d];p++;}
+      }
+    }
+    if(p!==out.length)throw Error('片段长度不符');
+    return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(out));
+  }
+  try{
+    const {entry,files}=unpack();
+    const data=new Map(files.map(([k,v])=>[k,decode(v)])),urls=new Map();
+    const text=k=>new TextDecoder().decode(data.get(k));
+    if(!data.has(entry))throw Error('入口缺失');
+    const root='https://project.invalid/';
+    const base=k=>root+k.split('/').map(encodeURIComponent).join('/');
+    function css(s,path){
+      return s.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi,(_,q,ref)=>'url("'+resource(ref.trim(),path)+'")');
+    }
+    const mime={js:'text/javascript',mjs:'text/javascript',css:'text/css',svg:'image/svg+xml',jpg:'image/jpeg',jpeg:'image/jpeg',woff:'font/woff',woff2:'font/woff2',ttf:'font/ttf',mp3:'audio/mpeg',wav:'audio/wav',mp4:'video/mp4',webm:'video/webm',ico:'image/x-icon',json:'application/json',wasm:'application/wasm'};
+    function resource(ref,path){
+      if(/^(data:|#)/i.test(ref))return ref;
+      const u=new URL(ref,base(path)),key=decodeURIComponent(u.pathname.slice(1));
+      if(u.origin!=='https://project.invalid'||!data.has(key))return 'about:blank';
+      if(!urls.has(key)){
+        urls.set(key,'about:blank');
+        const ext=key.split('.').pop().toLowerCase();
+        const content=ext==='css'?css(text(key),key):data.get(key);
+        urls.set(key,URL.createObjectURL(new Blob([content],{type:mime[ext]||'image/'+ext})));
+      }
+      return urls.get(key)+u.hash;
+    }
+    const doc=new DOMParser().parseFromString(text(entry),'text/html');
+    for(const el of doc.querySelectorAll('base,meta[http-equiv],link:not([rel=stylesheet])'))el.remove();
+    for(const el of doc.querySelectorAll('[src],link[href],[poster]')){
+      for(const attr of ['src','href','poster'])if(el.hasAttribute(attr))el.setAttribute(attr,resource(el.getAttribute(attr),entry));
+    }
+    for(const el of doc.querySelectorAll('style'))el.textContent=css(el.textContent,entry);
+    for(const el of doc.querySelectorAll('[style]'))el.setAttribute('style',css(el.getAttribute('style'),entry));
+    parent.postMessage({count:data.size},'*');
+    document.open();
+    document.write('<!doctype html>'+doc.documentElement.outerHTML);
+    document.close();
+  }catch(e){document.body.textContent='无法读取项目 · '+e.message;}
+}
+const form=document.querySelector('form'),input=document.querySelector('input'),statusLine=document.querySelector('output');
+let peer,timer,finished=false;
+function note(s){statusLine.textContent=s;}
+function closePeer(){clearTimeout(timer);if(peer)peer.close();peer=null;}
+function fail(message){closePeer();note(message);form.hidden=false;}
+function display(hash){
+  if(!/^#p1\.\d+\.[\w-]+$/.test(hash)||hash.length>196608)throw Error('快照无效');
+  finished=true;
+  closePeer();
+  const frame=document.createElement('iframe');
+  frame.title='项目网页';
+  frame.sandbox='allow-scripts';
+  frame.srcdoc=`<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob:; style-src 'unsafe-inline' blob:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src blob:; base-uri 'none'; form-action 'none'"><body><script>(${render.toString()})(${JSON.stringify(hash)})<\/script>`;
+  document.body.replaceChildren(frame);
+  frame.focus();
+}
+function receive(dc,token){
+  const parts=[];
+  let count=0;
+  dc.onopen=()=>{note('已连接，正在接收项目');dc.send('OPEN '+token);};
+  dc.onmessage=({data})=>{
+    try{
+      if(data==='DONE'&&count>0&&parts.length===count)return display(parts.join(''));
+      const m=typeof data==='string'&&/^(\d{1,3})\/(\d{1,3}) ([#\w.-]{1,800})$/.exec(data);
+      if(!m||+m[1]!==parts.length||+m[2]>246||+m[2]<=parts.length||(count&&+m[2]!==count))throw Error('项目分块异常');
+      count=+m[2];parts.push(m[3]);
+      note('DataChannel · 已接收 '+parts.length+'/'+count+' 块');
+      let crc=-1;
+      for(const c of data){
+        crc^=c.charCodeAt(0);
+        for(let i=0;i<8;i++)crc=(crc>>>1)^((crc&1)?0xedb88320:0);
+      }
+      const ack='ACK '+m[1]+' '+(~crc>>>0);
+      setTimeout(()=>{if(dc.readyState==='open')dc.send(ack);},35);
+    }catch(e){fail(e.message);}
+  };
+}
+function start(ticket){
+  const [base,tail,...extra]=ticket.split('!');
+  if(extra.length||!tail||!/^([0-9a-f]{64})(~[0-9.]+)?$/.test(tail))return fail('配对信息不完整');
+  form.hidden=true;
+  timer=setTimeout(()=>fail('连接超时，请重新配对'),45000);
+  connect(base+tail.slice(64),s=>{if(!finished)note(s);},pc=>{peer=pc;},tail.slice(0,64))
+    .catch(()=>fail('无法连接，请检查配对信息和浏览器 WebRTC 支持'));
+}
+form.onsubmit=e=>{e.preventDefault();const value=input.value.trim();input.value='';start(value);};
+addEventListener('pagehide',closePeer);
+if(location.hash){
+  const ticket=location.hash.slice(1);
+  if(location.protocol==='https:'){
+    try{history.replaceState(null,'',location.pathname);}catch{}
+  }
+  start(ticket);
+}
+</script></html>
