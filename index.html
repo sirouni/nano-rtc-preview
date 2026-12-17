@@ -1,0 +1,90 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>9P · DataChannel</title>
+<style>
+body{margin:0;background:#101a21;color:white;font:16px system-ui}header{padding:24px 20px;color:#63dfc8}pre{white-space:pre-wrap;overflow-wrap:anywhere;padding:0 20px;color:#bfd4dd}iframe{border:none;width:100%;height:60vh}
+</style>
+<header>9P · WebRTC 文件测试</header>
+<pre id="log">正在初始化…</pre>
+<script>
+'use strict';
+const log=document.getElementById('log');
+const note=text=>log.textContent+='\n'+text;
+async function connect(fragment,note,register,render){
+  const [tag,localIP,...extra]=fragment.split('~');
+  if(extra.length||localIP!==undefined&&(!/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/.test(localIP)||
+    !/^\d{1,3}(\.\d{1,3}){3}$/.test(localIP)||localIP.split('.').some(v=>+v>255||String(+v)!==v)))throw Error('本机地址无效');
+  if(!/^\d{1,5}\.\d{1,5}\.[a-f0-9]{12}\.[a-f0-9]{32}\.[a-f0-9]{64}$/.test(tag))throw Error('测试地址不完整');
+  const [port,stunPort,user,password,hash]=tag.split('.');
+  if(+port<1024||+port>65535||+stunPort<1024||+stunPort>65535||+port===+stunPort)throw Error('端口无效');
+  note('测试号 '+port+' · STUN '+stunPort+(localIP?' · 本机网卡':' · 仅回环'));
+  if(typeof RTCPeerConnection!=='function')throw Error('当前页面无 RTCPeerConnection');
+  const pc=new RTCPeerConnection({iceServers:[{urls:'stun:127.0.0.1:'+stunPort}]});
+  register(pc);
+  const dc=pc.createDataChannel('test',{negotiated:true,id:0,ordered:true});
+  pc.oniceconnectionstatechange=()=>note('ICE '+pc.iceConnectionState);
+  pc.onconnectionstatechange=()=>note('连接 '+pc.connectionState);
+  pc.onicecandidateerror=e=>note('ICE '+e.errorCode+' '+e.errorText);
+  dc.onerror=()=>note('数据通道错误');
+  const names=['index.html','site.css','app.js'],files=[];
+  let verifying=false;
+  dc.onopen=()=>{note('DataChannel 已打开');dc.send('GET '+names[0]);};
+  dc.onmessage=async ({data})=>{
+    try{
+      if(!verifying){
+        if(typeof data!=='string'||data.length>1024)throw Error('文件格式异常');
+        files.push(data);verifying=true;
+        if(globalThis.crypto&&crypto.subtle){
+          const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(data));
+          dc.send('SHA256 '+Array.from(new Uint8Array(digest),v=>v.toString(16).padStart(2,'0')).join(''));
+        }else dc.send('ECHO '+data);
+        return;
+      }
+      if(data!=='OK '+files.length)throw Error('校验失败');
+      note('✓ '+names[files.length-1]);verifying=false;
+      if(files.length<3)return dc.send('GET '+names[files.length]);
+      render(files);
+    }catch(e){note(e.message);}
+  };
+  pc.onicegatheringstatechange=()=>note('收集 '+pc.iceGatheringState);
+  const seen=new Set();
+  pc.onicecandidate=({candidate:c})=>{
+    if(c&&!seen.has(c.type)){seen.add(c.type);note('候选 '+c.type);}
+  };
+  note('正在创建连接');
+  await pc.setLocalDescription(await pc.createOffer());
+  const mid=pc.localDescription.sdp.match(/a=mid:([^\r\n]+)/)[1];
+  const lines=['v=0','o=- 1 1 IN IP4 127.0.0.1','s=-','t=0 0','a=ice-lite','a=group:BUNDLE '+mid,
+    'm=application '+port+' UDP/DTLS/SCTP webrtc-datachannel','c=IN IP4 127.0.0.1','a=mid:'+mid,
+    'a=ice-ufrag:'+user,'a=ice-pwd:'+password,'a=fingerprint:sha-256 '+hash.toUpperCase().match(/../g).join(':'),
+    'a=setup:passive','a=sctp-port:5000','a=max-message-size:1024',
+    'a=candidate:1 1 UDP 2130706431 127.0.0.1 '+port+' typ host','a=end-of-candidates',''];
+  if(localIP)lines.splice(-2,0,'a=candidate:2 1 UDP 2130706175 '+localIP+' '+port+' typ host');
+  await pc.setRemoteDescription({type:'answer',sdp:lines.join('\r\n')});
+  note('本机双端口已设置');
+  async function stats(){
+    if(dc.readyState==='open')return;
+    try{
+      const report=await pc.getStats();
+      const pairs=[];
+      report.forEach(p=>{
+        if(p.type==='candidate-pair')pairs.push(p.state+' 发 '+(p.requestsSent==null?'?':p.requestsSent)+' 收 '+(p.responsesReceived==null?'?':p.responsesReceived)+(p.nominated?' 已选中':''));
+      });
+      note('ICE '+pc.iceConnectionState+' · '+(pairs.slice(0,4).join(' / ')||'暂无候选对统计'));
+    }catch{note('无法读取 ICE 统计');}
+  }
+  setTimeout(stats,5000);
+  setTimeout(stats,12000);
+  setTimeout(()=>{if(files.length<3||verifying)note('尚未完成，请返回查看检测结果');},15000);
+}
+connect(location.hash.slice(1),note,pc=>addEventListener('pagehide',()=>pc.close()),files=>{
+      note('3 个文件校验通过，请点击下方按钮');
+      const view=document.createElement('iframe');
+      view.sandbox='allow-scripts';
+      view.srcdoc=files[0].replace('<link rel="stylesheet" href="site.css">','<style>'+files[1]+'</style>')
+        .replace('<script src="app.js"><\/script>','<script>'+files[2]+'<\/script>');
+      document.body.appendChild(view);
+}).catch(e=>note(e.name+' '+e.message));
+</script>
